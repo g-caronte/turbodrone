@@ -372,6 +372,7 @@ async def lifespan(app: FastAPI):
             "width": int(os.getenv("RXDRONE_VIDEO_WIDTH", 640)),
             "height": int(os.getenv("RXDRONE_VIDEO_HEIGHT", 480)),
             "fps": int(os.getenv("RXDRONE_VIDEO_FPS", 25)),
+            "camera": int(os.getenv("RXDRONE_CAMERA", 0)),  # 0 = front, 1 = down
             "rotate": int(os.getenv("RXDRONE_ROTATE", 90)),  # degrees clockwise
             "dump_dir": os.getenv("RXDRONE_DUMP_DIR") or None,
             "debug": os.getenv("RXDRONE_VIDEO_DEBUG", "false").lower() in ("1", "true", "yes", "on"),

@@ -197,11 +197,116 @@ class RxdroneVideoProtocolTests(unittest.TestCase):
             adapter.stop()
             ctp.close()
 
-        self.assertEqual(seen[:2], ["APP_ACCESS", "OPEN_RT_STREAM"])
+        self.assertEqual(seen[:3], ["APP_ACCESS", "CLOSE_PULL_RT_STREAM", "OPEN_RT_STREAM"])
         self.assertFalse({"FLYING_CTRL", "CONTROL_MODE"} & set(seen))
         # the frame queue keeps only the newest 2 frames, so the first may be replaced
         self.assertTrue(received)
         self.assertEqual(received[-1], frames[-1])
+
+    def test_switch_camera_with_fake_drone_on_localhost(self):
+        """Front on port A, down camera on port B; switching closes one stream and
+        opens the other, and packets from the inactive port are ignored."""
+        ctp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ctp.bind(("127.0.0.1", 0))
+        ctp.settimeout(4)
+        ports = []
+        for _ in range(2):
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.bind(("127.0.0.1", 0))
+            ports.append(probe.getsockname()[1])
+            probe.close()
+        front_port, down_port = ports
+
+        adapter = RxdroneVideoProtocolAdapter(
+            "127.0.0.1", ctp.getsockname()[1], front_port, rear_video_port=down_port, rotate=0
+        )
+        front_jpeg, down_jpeg = _jpeg(2500), _jpeg(3500)
+        seen = []
+        stop = threading.Event()
+
+        def send(port, frame, seq):
+            out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            for offset in range(0, len(frame), 1200):
+                out.sendto(_slice(seq, frame, offset, 1200), ("127.0.0.1", port))
+            out.close()
+
+        def fake_drone():
+            active = None
+            seq = 1
+            while not stop.is_set():
+                try:
+                    ctp.settimeout(0.05)
+                    data, _ = ctp.recvfrom(4096)
+                    for topic, _ in split_ctp_packets(data)[0]:
+                        seen.append(topic)
+                        if topic == "OPEN_RT_STREAM":
+                            active = "front"
+                        elif topic == "OPEN_PULL_RT_STREAM":
+                            active = "down"
+                except socket.timeout:
+                    pass
+                except OSError:
+                    return
+                if active:
+                    # the real drone streams one camera only; here both ports get
+                    # their camera's image, to check the adapter ignores the inactive one
+                    send(front_port, front_jpeg, seq)
+                    send(down_port, down_jpeg, seq + 1)
+                    seq += 2
+
+        def frames_for(seconds):
+            got = []
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                frame = adapter.get_frame(timeout=0.1)
+                if frame:
+                    got.append(frame.data)
+            return got
+
+        def wait_for(expected):
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                frame = adapter.get_frame(timeout=0.2)
+                if frame and frame.data == expected:
+                    return True
+            return False
+
+        thread = threading.Thread(target=fake_drone, daemon=True)
+        thread.start()
+        adapter.start()
+        try:
+            self.assertTrue(wait_for(front_jpeg))
+            got = frames_for(0.5)
+            self.assertTrue(got)
+            self.assertNotIn(down_jpeg, got)  # inactive port ignored
+            self.assertEqual(adapter.switch_camera(), RxdroneVideoProtocolAdapter.CAMERA_DOWN)
+            self.assertTrue(wait_for(down_jpeg))
+            self.assertEqual(adapter.camera, RxdroneVideoProtocolAdapter.CAMERA_DOWN)
+            got = frames_for(0.5)
+            self.assertTrue(got)
+            self.assertNotIn(front_jpeg, got)
+            self.assertEqual(adapter.switch_camera(), RxdroneVideoProtocolAdapter.CAMERA_FRONT)
+            self.assertTrue(wait_for(front_jpeg))
+        finally:
+            adapter.stop()
+            stop.set()
+            thread.join(timeout=1)
+            ctp.close()
+
+        opens = [t for t in seen if t.startswith(("OPEN_", "CLOSE_"))]
+        self.assertEqual(
+            opens[:6],
+            ["CLOSE_PULL_RT_STREAM", "OPEN_RT_STREAM", "CLOSE_RT_STREAM",
+             "OPEN_PULL_RT_STREAM", "CLOSE_PULL_RT_STREAM", "OPEN_RT_STREAM"],
+        )
+
+    def test_switch_camera_requested_toggles_before_session_applies_it(self):
+        adapter = RxdroneVideoProtocolAdapter("127.0.0.1", 1, 1, rotate=0)
+        self.assertEqual(adapter.switch_camera(), 1)
+        self.assertEqual(adapter.switch_camera(), 0)
+        self.assertEqual(adapter.camera, 0)  # not started: nothing applied yet
+        with self.assertRaises(ValueError):
+            RxdroneVideoProtocolAdapter("127.0.0.1", 1, 1, camera=2)
 
 
 if __name__ == "__main__":

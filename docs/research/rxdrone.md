@@ -155,6 +155,18 @@ path (see Status above): CTP on UDP `2228` via the shared
 `utils/cooingdv_jieli_ctp.py`, JPEG slices on UDP `2224`. The RTP/SDP path
 described above was not observed on this hardware.
 
+Second camera (verified 2026-12-03): the drone announces it with
+`PULL_VIDEO_STATUS {"status":"1",...}` at connect time. It points down and is
+opened with `OPEN_PULL_RT_STREAM` / closed with `CLOSE_PULL_RT_STREAM`; slices go
+to the client's UDP `2225`, same format, 240x320. Only one camera streams at a
+time: the first `OPEN_*` picks the camera (a second `OPEN_PULL_RT_STREAM` is
+acknowledged but ignored; `OPEN_RT_STREAM` while the down camera runs only moves
+it to port 2224), so the adapter closes the current stream before opening the
+other (`switch_camera()`, mirroring `HDManualCtrlActivity.switchCameraRunnable`).
+`OPEN_FIX_RT_STREAM` (PiP) answers `CTP_NO_TOPIC_MSG` and `OPEN_SECOND_RT_STREAM`
+yields no video on this firmware. `FLIGHT_FLIP {"FLIP_VALUE":"1"}` rotates the
+front image by 180° (not exposed).
+
 ## RC Controls
 
 RxDrone implements **three stick encoders** and **three transports**.

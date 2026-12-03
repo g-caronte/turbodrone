@@ -7,6 +7,11 @@ How the stock app gets video on 192.168.80.x (dev_desc.txt reports net_type=1):
      (no RTP and no SDP server, unlike cooingdv_jieli; see RxdroneVideoModel)
   3. CTP_KEEP_ALIVE (empty payload) keeps the session up; CLOSE_RT_STREAM stops it
 
+Second camera (pointing down): OPEN_PULL_RT_STREAM / CLOSE_PULL_RT_STREAM, same
+slice format, pushed to the phone's UDP port 2225. The drone streams one camera
+at a time: to switch, close the current stream and open the other one
+(switch_camera(); verified on the drone on 2026-12-03).
+
 The camera is mounted sideways: frames arrive as 240x320 portrait and are
 rotated (default 90 deg clockwise, RXDRONE_ROTATE) before being handed on.
 
@@ -19,6 +24,7 @@ import json
 import logging
 import os
 import queue
+import select
 import socket
 import struct
 import threading
@@ -37,6 +43,8 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
     DEFAULT_DRONE_IP: Final = "192.168.80.1"
     DEFAULT_CTP_PORT: Final = 2228
     DEFAULT_VIDEO_PORT: Final = 2224
+    DEFAULT_REAR_VIDEO_PORT: Final = 2225
+    SWITCH_SETTLE_S: Final = 0.3
     KEEPALIVE_S: Final = 5.0
     NO_DATA_REOPEN_S: Final = 3.0
     NO_DATA_GIVEUP_S: Final = 15.0
@@ -47,10 +55,26 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
     TOPIC_KEEP_ALIVE: Final = "CTP_KEEP_ALIVE"
     TOPIC_OPEN_RT_STREAM: Final = "OPEN_RT_STREAM"
     TOPIC_CLOSE_RT_STREAM: Final = "CLOSE_RT_STREAM"
+    TOPIC_OPEN_PULL_RT_STREAM: Final = "OPEN_PULL_RT_STREAM"
+    TOPIC_CLOSE_PULL_RT_STREAM: Final = "CLOSE_PULL_RT_STREAM"
     TOPIC_BAT_STATUS: Final = "BAT_STATUS"
     ALLOWED_TOPICS: Final = frozenset(
-        {TOPIC_APP_ACCESS, TOPIC_KEEP_ALIVE, TOPIC_OPEN_RT_STREAM, TOPIC_CLOSE_RT_STREAM}
+        {
+            TOPIC_APP_ACCESS,
+            TOPIC_KEEP_ALIVE,
+            TOPIC_OPEN_RT_STREAM,
+            TOPIC_CLOSE_RT_STREAM,
+            TOPIC_OPEN_PULL_RT_STREAM,
+            TOPIC_CLOSE_PULL_RT_STREAM,
+        }
     )
+    CAMERA_FRONT: Final = 0
+    CAMERA_DOWN: Final = 1
+    # camera -> (open topic, close topic)
+    CAMERA_TOPICS: Final = {
+        CAMERA_FRONT: (TOPIC_OPEN_RT_STREAM, TOPIC_CLOSE_RT_STREAM),
+        CAMERA_DOWN: (TOPIC_OPEN_PULL_RT_STREAM, TOPIC_CLOSE_PULL_RT_STREAM),
+    }
 
     FORMAT_JPEG: Final = 0
     ROTATE_CODES: Final = {
@@ -65,6 +89,8 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
         control_port: int = DEFAULT_CTP_PORT,
         video_port: int = DEFAULT_VIDEO_PORT,
         *,
+        rear_video_port: int = DEFAULT_REAR_VIDEO_PORT,
+        camera: int = CAMERA_FRONT,
         width: int = 640,
         height: int = 480,
         fps: int = 25,
@@ -74,6 +100,11 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
         debug: bool = False,
     ) -> None:
         super().__init__(drone_ip, control_port, video_port)
+        if camera not in self.CAMERA_TOPICS:
+            raise ValueError(f"camera must be 0 (front) or 1 (down), not {camera}")
+        self.rear_video_port = rear_video_port
+        self.camera = camera
+        self.requested_camera = camera  # set by switch_camera(), applied by the session thread
         self.width = width
         self.height = height
         self.fps = fps
@@ -102,6 +133,8 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
         self._threads: list[threading.Thread] = []
         self._ctp_sock: Optional[socket.socket] = None
         self._video_sock: Optional[socket.socket] = None
+        self._rear_video_sock: Optional[socket.socket] = None
+        self._switch_requested = threading.Event()
         self._frame_q: "queue.Queue[VideoFrame]" = queue.Queue(maxsize=2)
         self._packets = 0
         self._last_data = 0.0
@@ -114,15 +147,8 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
         self._ctp_sock.bind(("", 0))
         self._ctp_sock.settimeout(0.5)
 
-        video_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        video_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            video_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-        except OSError:
-            pass
-        video_sock.bind(("", self.video_port))
-        video_sock.settimeout(0.5)
-        self._video_sock = video_sock
+        self._video_sock = self._open_video_socket(self.video_port)
+        self._rear_video_sock = self._open_video_socket(self.rear_video_port)
 
         self._running.set()
         self._last_data = time.monotonic()
@@ -136,31 +162,37 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
             self._threads.append(thread)
 
         self._send_ctp(self.TOPIC_APP_ACCESS, {"type": "0", "ver": "1.0"})
+        # a stream of the other camera left open (e.g. backend restarted) would
+        # keep its camera even after our OPEN: close it first
+        self._send_ctp(self.CAMERA_TOPICS[1 - self.camera][1], {"status": "1"})
         time.sleep(0.3)
         self.send_start_command()
         logger.info(
-            "[rxdrone-video] started: CTP %s:%s, listening UDP %s",
+            "[rxdrone-video] started: CTP %s:%s, listening UDP %s (front) and %s (down), camera %s",
             self.drone_ip,
             self.control_port,
             self.video_port,
+            self.rear_video_port,
+            self.camera_name,
         )
 
     def stop(self) -> None:
         # _running may already be cleared by the session watchdog; clean up anyway
         if self._ctp_sock is None and self._video_sock is None:
             return
-        self._send_ctp(self.TOPIC_CLOSE_RT_STREAM, {"status": "1"})
+        for _, close_topic in self.CAMERA_TOPICS.values():
+            self._send_ctp(close_topic, {"status": "1"})
         self._running.clear()
         for thread in self._threads:
             thread.join(timeout=1.5)
         self._threads.clear()
-        for sock in (self._ctp_sock, self._video_sock):
+        for sock in (self._ctp_sock, self._video_sock, self._rear_video_sock):
             if sock:
                 try:
                     sock.close()
                 except OSError:
                     pass
-        self._ctp_sock = self._video_sock = None
+        self._ctp_sock = self._video_sock = self._rear_video_sock = None
         logger.info(
             "[rxdrone-video] stopped (frames %d, dropped %d, bad %d)",
             self.model.completed,
@@ -180,10 +212,23 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
     def get_packets(self) -> list[bytes]:
         return []
 
+    @property
+    def camera_name(self) -> str:
+        return "front" if self.camera == self.CAMERA_FRONT else "down"
+
+    def switch_camera(self) -> int:
+        """Toggle front/down camera and return the camera requested.
+        Non-blocking: the session thread closes the old stream and opens the new one."""
+        self.requested_camera = (
+            self.CAMERA_DOWN if self.requested_camera == self.CAMERA_FRONT else self.CAMERA_FRONT
+        )
+        self._switch_requested.set()
+        return self.requested_camera
+
     # ────────── BaseVideoProtocolAdapter API ────────── #
     def send_start_command(self) -> None:
         self._send_ctp(
-            self.TOPIC_OPEN_RT_STREAM,
+            self.CAMERA_TOPICS[self.camera][0],
             {
                 "format": str(self.FORMAT_JPEG),
                 "w": str(self.width),
@@ -208,6 +253,30 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
         )
 
     # ────────── internals ────────── #
+    @staticmethod
+    def _open_video_socket(port: int) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        except OSError:
+            pass
+        sock.bind(("", port))
+        sock.setblocking(False)
+        return sock
+
+    def _do_switch(self) -> None:
+        old, new = self.camera, self.requested_camera
+        if new == old:  # e.g. two quick presses
+            return
+        self._send_ctp(self.CAMERA_TOPICS[old][1], {"status": "1"})
+        time.sleep(self.SWITCH_SETTLE_S)
+        self.model = RxdroneVideoModel()  # drop half-assembled frames of the old camera
+        self.camera = new
+        self._last_data = time.monotonic()  # give the new stream time before re-opening
+        self.send_start_command()
+        logger.info("[rxdrone-video] switched camera to %s", self.camera_name)
+
     def _rotate(self, jpeg: bytes) -> bytes:
         if not self.rotate or self._cv2 is None:
             return jpeg
@@ -264,13 +333,25 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
         dump = self._open_dump()
         dump_until = time.monotonic() + self.DUMP_SECONDS
         try:
+            front, down = self._video_sock, self._rear_video_sock
             while self._running.is_set():
                 try:
-                    packet, _ = self._video_sock.recvfrom(65535)
-                except socket.timeout:
-                    continue
-                except OSError:
+                    ready, _, _ = select.select([front, down], [], [], 0.5)
+                except (OSError, ValueError):
                     break
+                packet = None
+                for sock in ready:
+                    try:
+                        data, _ = sock.recvfrom(65535)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        return
+                    # one camera at a time: ignore stragglers from the other port
+                    if (sock is front) == (self.camera == self.CAMERA_FRONT):
+                        packet = data
+                if packet is None:
+                    continue
                 now = time.monotonic()
                 if dump:
                     if now < dump_until:
@@ -313,6 +394,8 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
                     self.TOPIC_APP_ACCESS,
                     self.TOPIC_OPEN_RT_STREAM,
                     self.TOPIC_CLOSE_RT_STREAM,
+                    self.TOPIC_OPEN_PULL_RT_STREAM,
+                    self.TOPIC_CLOSE_PULL_RT_STREAM,
                     self.TOPIC_BAT_STATUS,
                 ):
                     logger.info("[rxdrone-video] RX %s %s", topic, body)
@@ -326,7 +409,10 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
         last_keepalive = time.monotonic()
         last_reopen = 0.0
         while self._running.is_set():
-            time.sleep(0.5)
+            if self._switch_requested.wait(0.5):
+                self._switch_requested.clear()
+                self._do_switch()
+                last_reopen = time.monotonic()
             now = time.monotonic()
             if now - last_keepalive >= self.KEEPALIVE_S:
                 self._send_ctp(self.TOPIC_KEEP_ALIVE)
@@ -337,6 +423,10 @@ class RxdroneVideoProtocolAdapter(BaseVideoProtocolAdapter):
                 self._running.clear()  # VideoReceiverService will recreate us
                 return
             if idle >= self.NO_DATA_REOPEN_S and now - last_reopen >= self.NO_DATA_REOPEN_S:
-                logger.info("[rxdrone-video] no video for %.1fs, re-sending OPEN_RT_STREAM", idle)
+                logger.info(
+                    "[rxdrone-video] no video for %.1fs, re-sending %s",
+                    idle,
+                    self.CAMERA_TOPICS[self.camera][0],
+                )
                 self.send_start_command()
                 last_reopen = now
