@@ -1,0 +1,208 @@
+import socket
+import struct
+import threading
+import time
+import unittest
+
+from models.cooingdv_rc import CooingdvRcModel
+from models.rxdrone_video_model import RxdroneVideoModel
+from protocols.rxdrone_rc_protocol_adapter import RxdroneRcProtocolAdapter
+from protocols.rxdrone_video_protocol import RxdroneVideoProtocolAdapter
+from utils.cooingdv_jieli_ctp import split_ctp_packets
+
+try:
+    import cv2
+    import numpy as np
+except ImportError:  # pragma: no cover - OpenCV is a backend requirement
+    cv2 = None
+
+
+def _slice(seq, frame, offset, chunk, ptype=2):
+    """One slice as libjl_player parses it: <type u8><0><len u16><seq><size><offset><ts>."""
+    data = frame[offset : offset + chunk]
+    return struct.pack("<BBHIIII", ptype, 0, len(data), seq, len(frame), offset, 0) + data
+
+
+def _jpeg(size):
+    return b"\xff\xd8\xff\xe0" + bytes((i * 7) & 0xFF for i in range(size - 6)) + b"\xff\xd9"
+
+
+def _xor(data):
+    checksum = 0
+    for value in data:
+        checksum ^= value
+    return checksum
+
+
+class RxdroneRcProtocolTests(unittest.TestCase):
+    def setUp(self):
+        self.adapter = RxdroneRcProtocolAdapter()  # disabled: never opens a socket
+        self.model = CooingdvRcModel()
+
+    def test_neutral_packet_matches_stock_app(self):
+        packet = self.adapter.build_control_packet(self.model)
+        self.assertEqual(packet.hex(" "), "66 14 80 80 80 80 00 00 00 00 00 00 00 00 00 00 00 00 00 99")
+
+    def test_packets_verified_on_the_drone(self):
+        # captured from the working HY test on 2026-12-03
+        self.assertEqual(
+            self.adapter.build_packet(128, 128, 220, 128, 0, 0).hex(" "),
+            "66 14 80 80 dc 80 00 00 00 00 00 00 00 00 00 00 00 00 5c 99",
+        )
+        self.assertEqual(
+            self.adapter.build_packet(128, 128, 128, 128, 0x02, 0).hex(" "),
+            "66 14 80 80 80 80 02 00 00 00 00 00 00 00 00 00 00 00 02 99",
+        )
+
+    def test_takeoff_is_held_then_cleared(self):
+        self.model.takeoff()
+        for packet in (self.adapter.build_control_packet(self.model), self.adapter.build_control_packet(self.model)):
+            self.assertEqual(len(packet), 20)
+            self.assertEqual(packet[6], 0x01)
+            self.assertEqual(packet[18], _xor(packet[2:18]))
+
+        self.adapter._oneshot_until = 0
+        self.assertEqual(self.adapter.build_control_packet(self.model)[6], 0)
+
+    def test_land_uses_takeoff_bit(self):
+        self.model.land()
+        self.assertEqual(self.adapter.build_control_packet(self.model)[6], 0x01)
+
+    def test_gyro_and_headless_flags(self):
+        self.model.calibrate_gyro()
+        self.assertEqual(self.adapter.build_control_packet(self.model)[6], 0x04)
+        self.model.toggle_headless()
+        self.assertEqual(self.adapter.build_control_packet(self.model)[7], 0x01)
+
+    def test_emergency_stop_overrides_other_flags(self):
+        self.model.takeoff_flag = True
+        self.model.stop_flag = True
+        self.assertEqual(self.adapter.build_control_packet(self.model)[6], 0x02)
+
+    def test_disabled_adapter_never_opens_socket(self):
+        self.assertFalse(self.adapter.enabled)
+        self.assertIsNone(self.adapter.sock)
+        self.adapter.send_control_packet(b"\x66")  # must be a no-op
+
+
+class RxdroneVideoModelTests(unittest.TestCase):
+    def setUp(self):
+        self.model = RxdroneVideoModel()
+
+    def test_full_plus_short_slice_in_one_datagram(self):
+        # real case: seq 5, frame_size 3064 -> [hdr len 2964][2964][hdr len 100][100]
+        jpeg = _jpeg(3064)
+        datagram = _slice(5, jpeg, 0, 2964) + _slice(5, jpeg, 2964, 100)
+        self.assertEqual(len(datagram), 3104)  # matches the captured datagram length
+        self.assertEqual(self.model.feed(datagram), [jpeg])
+        self.assertEqual(self.model.bad_packets, 0)
+
+    def test_three_slices_no_header_leaks(self):
+        jpeg = _jpeg(6136)
+        datagram = _slice(11, jpeg, 0, 2964) + _slice(11, jpeg, 2964, 2964) + _slice(11, jpeg, 5928, 208)
+        self.assertEqual(self.model.feed(datagram), [jpeg])
+
+    def test_slices_in_separate_datagrams(self):
+        jpeg = _jpeg(6000)
+        self.assertEqual(self.model.feed(_slice(6, jpeg, 0, 2964)), [])
+        self.assertEqual(self.model.feed(_slice(6, jpeg, 2964, 9999)), [jpeg])
+
+    def test_stale_frames_dropped(self):
+        f7, f8 = _jpeg(5000), _jpeg(5000)
+        self.assertEqual(self.model.feed(_slice(7, f7, 0, 2964)), [])  # frame 7 never completes
+        self.assertEqual(self.model.feed(_slice(8, f8, 2964, 9999)), [])
+        self.assertEqual(self.model.feed(_slice(8, f8, 0, 2964)), [f8])
+        self.assertEqual(self.model.dropped, 1)
+        self.assertEqual(self.model.feed(_slice(7, f7, 2964, 9999)), [])  # late slice ignored
+
+    def test_garbage_and_truncated_ignored(self):
+        self.assertEqual(self.model.feed(b"short"), [])
+        self.assertEqual(self.model.feed(struct.pack("<BBHIIII", 9, 0, 10, 1, 10, 0, 0) + b"x" * 10), [])
+        self.assertEqual(self.model.feed(struct.pack("<BBHIIII", 2, 0, 500, 1, 500, 0, 0) + b"x" * 10), [])
+        self.assertEqual(self.model.bad_packets, 3)
+
+    def test_flagged_type_0x82_accepted(self):
+        # the first frame of a real stream arrives with type 0x82
+        jpeg = _jpeg(2552)
+        self.assertEqual(self.model.feed(_slice(1, jpeg, 0, 2552, ptype=0x82)), [jpeg])
+
+    def test_ingest_chunk_returns_video_frame(self):
+        jpeg = _jpeg(2000)
+        frame = self.model.ingest_chunk(payload=_slice(3, jpeg, 0, 2000))
+        self.assertEqual(frame.data, jpeg)
+        self.assertEqual(frame.format, "jpeg")
+        self.assertEqual(frame.size, len(jpeg))
+
+
+class RxdroneVideoProtocolTests(unittest.TestCase):
+    @unittest.skipIf(cv2 is None, "OpenCV not installed")
+    def test_rotation_90_clockwise(self):
+        img = np.zeros((320, 240, 3), np.uint8)
+        img[:20, :20] = 255  # white square top-left
+        jpeg = cv2.imencode(".jpg", img)[1].tobytes()
+
+        adapter = RxdroneVideoProtocolAdapter("127.0.0.1", 1, 1, rotate=90)
+        rotated = cv2.imdecode(np.frombuffer(adapter._rotate(jpeg), np.uint8), cv2.IMREAD_GRAYSCALE)
+        self.assertEqual(rotated.shape, (240, 320))
+        self.assertGreater(rotated[:20, -20:].mean(), 200)  # top-left moved to top-right
+        self.assertEqual(RxdroneVideoProtocolAdapter("127.0.0.1", 1, 1, rotate=0)._rotate(jpeg), jpeg)
+
+    def test_refuses_flight_topics(self):
+        adapter = RxdroneVideoProtocolAdapter("127.0.0.1", 1, 1, rotate=0)
+        for topic in ("FLYING_CTRL", "CONTROL_MODE"):
+            with self.assertRaises(RuntimeError):
+                adapter._send_ctp(topic)
+
+    def test_end_to_end_with_fake_drone_on_localhost(self):
+        ctp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ctp.bind(("127.0.0.1", 0))
+        ctp.settimeout(3)
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        video_port = probe.getsockname()[1]
+        probe.close()
+
+        adapter = RxdroneVideoProtocolAdapter("127.0.0.1", ctp.getsockname()[1], video_port, rotate=0)
+        seen = []
+        frames = [_jpeg(3000), _jpeg(7000), _jpeg(4500)]
+
+        def fake_drone():
+            while True:
+                try:
+                    data, _ = ctp.recvfrom(4096)
+                except socket.timeout:
+                    return
+                topics = [topic for topic, _ in split_ctp_packets(data)[0]]
+                seen.extend(topics)
+                if "OPEN_RT_STREAM" in topics:
+                    out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    # small slices: WSL mirrored-mode loopback drops datagrams > ~1.5 KB
+                    for i, frame in enumerate(frames):
+                        for offset in range(0, len(frame), 1200):
+                            out.sendto(_slice(100 + i, frame, offset, 1200), ("127.0.0.1", video_port))
+                    out.close()
+                    return
+
+        thread = threading.Thread(target=fake_drone, daemon=True)
+        thread.start()
+        adapter.start()
+        received = []
+        deadline = time.time() + 3
+        try:
+            while time.time() < deadline and len(received) < 3:
+                frame = adapter.get_frame(timeout=0.2)
+                if frame:
+                    received.append(frame.data)
+        finally:
+            adapter.stop()
+            ctp.close()
+
+        self.assertEqual(seen[:2], ["APP_ACCESS", "OPEN_RT_STREAM"])
+        self.assertFalse({"FLYING_CTRL", "CONTROL_MODE"} & set(seen))
+        # the frame queue keeps only the newest 2 frames, so the first may be replaced
+        self.assertTrue(received)
+        self.assertEqual(received[-1], frames[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

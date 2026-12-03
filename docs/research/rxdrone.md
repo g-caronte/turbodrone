@@ -18,6 +18,43 @@ main_activities:
   com.xaufohf.rxdrone.HDManualCtrlActivity
 ```
 
+## Status In TurboDrone
+
+Implemented as `DRONE_TYPE=rxdrone` and verified on hardware (HF UFO app 1.5.8,
+Wi-Fi `HF_...`, drone `192.168.80.1`, Jieli AC79 `AC79X_wifi_car_camera`,
+firmware `79.2220.12.6M10H.HFFLOW.1CH`) on 2026-12-03. Video works; flight
+commands were verified **without propellers**.
+
+Hardware findings that correct the static analysis below:
+
+- **Video is not RTP/SDP.** With `dev_desc.txt` `net_type=1` the drone pushes
+  Jieli realtime-stream slices to the client's UDP port `2224` (no port 6666,
+  no SDP server). Each datagram holds one or more `[20-byte header][data]`
+  slices; see `backend/models/rxdrone_video_model.py`. Frames arrive as
+  240x320 portrait at ~9 fps regardless of the requested size, so the adapter
+  rotates them 90 deg clockwise.
+- **CTP runs over UDP `2228`**: `APP_ACCESS`, then `OPEN_RT_STREAM`
+  `{"format":"0","w":"640","h":"480","fps":"25","rate":"0"}`.
+  `CTP_KEEP_ALIVE` must carry an **empty** payload; `{"op":"PUT"}` is answered
+  with `errno 6 CTP_NO_TOPIC_MSG`.
+- **RC is the 20-byte packet, not `Protocol1`.** `dev_desc.txt` has no
+  `protocol_version`, so the app uses `"-1"` -> `PROTOCOL_PLANE = 2` ->
+  `ProtocolOfHY`, the same layout as `ProtocolOfQuanzhi` below, sent raw to UDP
+  `192.168.80.1:3456` every 50 ms after ten single `0x00` bytes. The 13-byte
+  packet is ignored by this firmware.
+
+  ```text
+  66 14 roll pitch throttle yaw flag1 flag2 00x10 xor(bytes 2..17) 99
+  flag1: 0x01 take-off AND land (same bit), 0x02 motor stop,
+         0x04 gyro calibration, 0x08 flip, 0x20 light
+  flag2: 0x01 headless
+  ```
+
+  Speed (30/60/100%) is an app-side stick scale, not a flag. One-shot flags
+  are held for 1 s. Landing while on the ground takes off.
+
+The backend sends nothing on `3456` unless `RXDRONE_RC_ENABLED=true`.
+
 ## Relationship To Existing TurboDrone Backends
 
 RxDrone is a **Jieli-family whitelabel** closely related to the stack documented in
@@ -112,14 +149,11 @@ main loop used by `AVPlayer` in the reviewed flight screens.
 
 ### TurboDrone mapping (`rxdrone` video)
 
-Reuse or extend `cooingdv_jieli_video_protocol.py` under the **`rxdrone`** name:
-
-- Open stream via CTP (`OPEN_RT_STREAM` / CommandHub equivalent).
-- Listen on UDP `6666` for JPEG RTP (and add H.264 if `format=1`).
-- Run local SDP on TCP `6789`.
-
-Drone IP is **not** fixed to `192.168.8.15`; bind to the gateway subnet the phone
-uses (`192.168.80.1`, `192.168.8.1`, etc.).
+Implemented in `backend/protocols/rxdrone_video_protocol.py` +
+`backend/models/rxdrone_video_model.py` for the `192.168.80.x` / `net_type=1`
+path (see Status above): CTP on UDP `2228` via the shared
+`utils/cooingdv_jieli_ctp.py`, JPEG slices on UDP `2224`. The RTP/SDP path
+described above was not observed on this hardware.
 
 ## RC Controls
 
@@ -213,10 +247,11 @@ Speed modes adjust `speedPercent` (4.0 / 7.0 / 10.0) before channel scaling.
 
 ### TurboDrone mapping (`rxdrone` RC)
 
-- **Video**: start from `cooingdv_jieli` video adapter; ship as `rxdrone` with
-  configurable drone IP.
-- **RC (HD / 192.168.80.x)**: `rxdrone` — raw UDP to port `3456` with
-  `Protocol1` 13-byte builder; optional 8-byte when `protocol_version` implies it.
+- **Video**: implemented, see above.
+- **RC (HD / 192.168.80.x)**: implemented in
+  `backend/protocols/rxdrone_rc_protocol_adapter.py` — raw UDP to port `3456`
+  with the 20-byte HY packet (verified). `Protocol1` 13-byte / 8-byte variants
+  selected by other `protocol_version` values are not implemented.
 - **RC (manual / CommandHub)**: `rxdrone` — CommandHub `DataForm` + topic `0139`
   hex tunnel, or confirm with capture whether the device also accepts
   `FLYING_CTRL` on `2228` for the same firmware.
@@ -299,5 +334,5 @@ SDP 6789, video 6666, audio 1234
 
 - `docs/research/cooingdv.md` — Jieli/`cooingdv_jieli` family and CTP envelope
 - `docs/research/wifi_cam.md` — explains false-positive Jieli constant overlap
-- `turbodrone/backend/protocols/cooingdv_jieli_*` — first-pass Jieli adapters
-  to fork for `rxdrone` video
+- `turbodrone/backend/protocols/rxdrone_*` — `rxdrone` adapters
+- `turbodrone/backend/utils/cooingdv_jieli_ctp.py` — shared CTP envelope

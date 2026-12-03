@@ -24,6 +24,8 @@ from models.cooingdv_rc import CooingdvRcModel
 from protocols.cooingdv_rc_protocol_adapter import CooingdvRcProtocolAdapter
 from protocols.cooingdv_jieli_rc_protocol_adapter import CooingdvJieliRcProtocolAdapter
 from protocols.cooingdv_jieli_video_protocol import CooingdvJieliVideoProtocolAdapter
+from protocols.rxdrone_rc_protocol_adapter import RxdroneRcProtocolAdapter
+from protocols.rxdrone_video_protocol import RxdroneVideoProtocolAdapter
 from protocols.cooingdv_video_protocol import CooingdvVideoProtocolAdapter
 from models.wifi_cam_rc import WifiCamRcModel
 from protocols.wifi_cam_rc_protocol_adapter import WifiCamRcProtocolAdapter
@@ -50,10 +52,10 @@ logger = logging.getLogger(__name__)
 def main():
     parser = argparse.ArgumentParser(description="Drone teleoperation interface")
     parser.add_argument("--drone-type", type=str, default="s2x",
-                        choices=["s2x", "wifi_uav", "wifi_uav_fld", "wifi_uav_uav", "cooingdv", "cooingdv_jieli", "wifi_cam", "x69_lg"],
-                        help="Type of drone to control (s2x, wifi_uav, wifi_uav_fld, wifi_uav_uav, cooingdv, cooingdv_jieli, wifi_cam, or x69_lg, default: s2x)")
+                        choices=["s2x", "wifi_uav", "wifi_uav_fld", "wifi_uav_uav", "cooingdv", "cooingdv_jieli", "rxdrone", "wifi_cam", "x69_lg"],
+                        help="Type of drone to control (s2x, wifi_uav, wifi_uav_fld, wifi_uav_uav, cooingdv, cooingdv_jieli, rxdrone, wifi_cam, or x69_lg, default: s2x)")
     parser.add_argument("--drone-ip", type=str,
-                        help="Drone UDP IP address (default: s2x=172.16.10.1, wifi_uav=192.168.169.1, cooingdv=192.168.1.1, wifi_cam=192.168.4.153, x69_lg=172.16.11.1)")
+                        help="Drone UDP IP address (default: s2x=172.16.10.1, wifi_uav=192.168.169.1, cooingdv=192.168.1.1, rxdrone=192.168.80.1, wifi_cam=192.168.4.153, x69_lg=172.16.11.1)")
     parser.add_argument("--control-port", type=int,
                         help="Drone control port (default: s2x=8080, wifi_uav=8800)")
     parser.add_argument("--video-port", type=int,
@@ -121,6 +123,24 @@ def main():
         else:
             protocol_adapter = CooingdvRcProtocolAdapter(drone_ip, control_port)
             video_protocol_adapter_class = CooingdvVideoProtocolAdapter
+    elif args.drone_type == "rxdrone":
+        logger.info("[main] Using RxDrone / HF UFO (Jieli AC79) implementation.")
+        default_ip = RxdroneRcProtocolAdapter.DEFAULT_DRONE_IP
+        default_control_port = RxdroneRcProtocolAdapter.DEFAULT_PORT
+        default_video_port = RxdroneVideoProtocolAdapter.DEFAULT_VIDEO_PORT
+        default_rate = 20.0
+
+        drone_ip = args.drone_ip if args.drone_ip else default_ip
+        control_port = args.control_port if args.control_port else default_control_port
+        video_port = args.video_port if args.video_port else default_video_port
+
+        drone_model = CooingdvRcModel()
+        protocol_adapter = RxdroneRcProtocolAdapter(
+            drone_ip,
+            control_port,
+            enabled=os.getenv("RXDRONE_RC_ENABLED", "false").lower() in ("1", "true", "yes", "on"),
+        )
+        video_protocol_adapter_class = RxdroneVideoProtocolAdapter
     elif args.drone_type == "wifi_cam":
         logger.info("[main] Using WiFi_CAM native UDP implementation.")
         default_ip = "192.168.4.153"
@@ -214,6 +234,18 @@ def main():
             }
             if args.drone_type == "cooingdv_jieli":
                 video_protocol_args["video_port"] = video_port or 6666
+        elif args.drone_type == "rxdrone":
+            video_protocol_args = {
+                "drone_ip": drone_ip,
+                "control_port": int(os.getenv("RXDRONE_CTP_PORT", RxdroneVideoProtocolAdapter.DEFAULT_CTP_PORT)),
+                "video_port": video_port,
+                "width": int(os.getenv("RXDRONE_VIDEO_WIDTH", 640)),
+                "height": int(os.getenv("RXDRONE_VIDEO_HEIGHT", 480)),
+                "fps": int(os.getenv("RXDRONE_VIDEO_FPS", 25)),
+                "rotate": int(os.getenv("RXDRONE_ROTATE", 90)),
+                "dump_dir": os.getenv("RXDRONE_DUMP_DIR") or None,
+                "debug": os.getenv("RXDRONE_VIDEO_DEBUG", "false").lower() in ("1", "true", "yes", "on"),
+            }
         elif args.drone_type == "wifi_cam":
             video_protocol_args = {
                 "drone_ip": drone_ip,
@@ -325,4 +357,4 @@ def main():
             video_thread.join()          # wait until the window thread exits
 
 if __name__ == "__main__":
-    main()
+    main()

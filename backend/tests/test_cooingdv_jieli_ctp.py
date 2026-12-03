@@ -1,6 +1,6 @@
 import unittest
 
-from utils.cooingdv_jieli_ctp import build_ctp_packet, parse_ctp_packet
+from utils.cooingdv_jieli_ctp import build_ctp_packet, parse_ctp_packet, split_ctp_packets
 from protocols.cooingdv_jieli_rc_protocol_adapter import CooingdvJieliRcProtocolAdapter
 from models.cooingdv_rc import CooingdvRcModel
 
@@ -38,6 +38,26 @@ class CooingdvJieliCtpTests(unittest.TestCase):
         self.assertEqual(body["op"], "PUT")
         self.assertEqual(body["param"]["BYTE0"], "102")
         self.assertEqual(body["param"]["BYTE7"], "153")
+
+    def test_no_operation_builds_empty_payload(self):
+        packet = build_ctp_packet("CTP_KEEP_ALIVE", operation=None)
+        self.assertEqual(packet, b"CTP:" + (14).to_bytes(2, "little") + b"CTP_KEEP_ALIVE" + bytes(4))
+
+    def test_split_handles_multiple_messages_and_remainder(self):
+        first = build_ctp_packet("OPEN_RT_STREAM", {"w": "640"})
+        second = build_ctp_packet("CTP_KEEP_ALIVE", operation=None)
+        partial = build_ctp_packet("BAT_STATUS", {"level": "3"})
+
+        messages, rest = split_ctp_packets(b"junk" + first + second + partial[:9])
+        self.assertEqual(
+            messages,
+            [("OPEN_RT_STREAM", '{"op":"PUT","param":{"w":"640"}}'), ("CTP_KEEP_ALIVE", "")],
+        )
+        self.assertEqual(rest, partial[:9])
+
+        messages, rest = split_ctp_packets(rest + partial[9:])
+        self.assertEqual(messages, [("BAT_STATUS", '{"op":"PUT","param":{"level":"3"}}')])
+        self.assertEqual(rest, b"")
 
 
 if __name__ == "__main__":

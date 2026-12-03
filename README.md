@@ -83,11 +83,21 @@ DRONE_TYPE=s2x
 # DRONE_TYPE=cooingdv
 # For KY FPV / Jieli CTP control with first-pass RTP/JPEG video:
 # DRONE_TYPE=cooingdv_jieli
+# For HF UFO / RxDrone (com.xaufohf.rxdrone, Wi-Fi HF_..., 192.168.80.1):
+# DRONE_TYPE=rxdrone
 # For WiFi_CAM native UDP apps:
 # DRONE_TYPE=wifi_cam
 # For Loiley X69 / com.lg.drone apps:
 # DRONE_TYPE=x69_lg
 ```
+
+`rxdrone` starts **video only**: flight commands are not sent unless
+`RXDRONE_RC_ENABLED=true` (test without propellers first). Video is JPEG over the
+Jieli realtime stream (UDP `2224`), rotated 90° by default because the camera is
+mounted sideways. Options: `RXDRONE_ROTATE` (0/90/180/270), `RXDRONE_VIDEO_WIDTH`,
+`RXDRONE_VIDEO_HEIGHT`, `RXDRONE_VIDEO_FPS`, `RXDRONE_CTP_PORT` (default `2228`),
+`RXDRONE_VIDEO_DEBUG`, `RXDRONE_DUMP_DIR` (saves the first 30 s of raw video
+packets). See `docs/research/rxdrone.md`.
 
 `x69_lg` supports three video modes via `X69_LG_VIDEO_MODE`:
 
