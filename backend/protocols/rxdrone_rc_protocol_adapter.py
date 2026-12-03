@@ -17,6 +17,16 @@ ProtocolOfQuanzhi; the 13-byte Protocol1 is NOT accepted by this firmware.
   - one-shot flags are held for ~1 s, then cleared (the app does the same)
   - on start the app sends a few single 0x00 bytes
 
+Replies: for every control packet the drone answers on the same port with 10 bytes,
+sometimes two replies in one datagram:
+
+        66 2a 00 [int16 BE v] [int16 BE v] 00 00 2a       (the two int16 are always equal)
+
+v is the drone's vertical-speed estimate: 0 when still (also when tilted, rotated or
+sitting lower), positive going up, negative going down, decaying back to 0 when held
+still (verified by hand on 2026-12-03; unit unknown, roughly dm/s). It is not altitude
+or attitude. The stock app does not decode this format. Exposed as `vertical_speed`.
+
 SAFETY: nothing is sent unless RXDRONE_RC_ENABLED is true. While disabled the
 adapter builds packets (so the UI and logs work) but never opens the socket.
 """
@@ -54,6 +64,9 @@ class RxdroneRcProtocolAdapter(BaseProtocolAdapter):
     STARTUP_ZERO_INTERVAL_S: Final = 0.05
     DEBUG_LOG_INTERVAL_S: Final = 1.0
 
+    REPLY_LENGTH: Final = 10
+    REPLY_MARKER: Final = 0x2A
+
     def __init__(
         self,
         drone_ip: str = DEFAULT_DRONE_IP,
@@ -70,6 +83,10 @@ class RxdroneRcProtocolAdapter(BaseProtocolAdapter):
         self._pkt_counter = 0
         self._last_log = 0.0
         self.sock: Optional[socket.socket] = None
+        # telemetry from the drone's replies (None until the first one arrives)
+        self.vertical_speed: Optional[int] = None
+        self.last_reply_time: Optional[float] = None  # time.monotonic()
+        self.reply_count = 0
 
         if not self.enabled:
             logger.warning(
@@ -179,14 +196,47 @@ class RxdroneRcProtocolAdapter(BaseProtocolAdapter):
             pass
 
     def _drain(self) -> None:
-        """The drone answers on this port (10-byte 66 2a ... status); don't let it pile up."""
+        """Read every pending reply from the drone (non-blocking) and keep the telemetry."""
         if self.sock is None:
             return
         try:
             while True:
-                self.sock.recvfrom(2048)
+                data, _ = self.sock.recvfrom(2048)
+                self.handle_reply(data)
         except OSError:
             pass
+
+    @classmethod
+    def parse_reply(cls, data: bytes) -> list[int]:
+        """Vertical-speed values in a datagram (one per 10-byte 66 2a reply; others ignored)."""
+        values = []
+        for i in range(0, len(data) - cls.REPLY_LENGTH + 1, cls.REPLY_LENGTH):
+            msg = data[i:i + cls.REPLY_LENGTH]
+            if msg[0] == cls.START_MARKER and msg[1] == cls.REPLY_MARKER and msg[9] == cls.REPLY_MARKER:
+                values.append(int.from_bytes(msg[3:5], "big", signed=True))
+        return values
+
+    def handle_reply(self, data: bytes) -> None:
+        values = self.parse_reply(data)
+        if not values:
+            if self.debug_packets:
+                logger.debug("[rxdrone] unknown reply %s", data.hex(" "))
+            return
+        previous = self.vertical_speed
+        self.vertical_speed = values[-1]
+        self.last_reply_time = time.monotonic()
+        self.reply_count += len(values)
+        if self.debug_packets and self.vertical_speed != previous:
+            logger.debug("[rxdrone] vertical speed %s", self.vertical_speed)
+
+    def telemetry(self) -> dict:
+        """Latest data reported by the drone; stale if last_reply_age_s grows."""
+        age = None if self.last_reply_time is None else time.monotonic() - self.last_reply_time
+        return {
+            "vertical_speed": self.vertical_speed,
+            "last_reply_age_s": age,
+            "reply_count": self.reply_count,
+        }
 
     def toggle_debug(self) -> bool:
         self.debug_packets = not self.debug_packets

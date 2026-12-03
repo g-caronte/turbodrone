@@ -84,6 +84,55 @@ class RxdroneRcProtocolTests(unittest.TestCase):
         self.assertIsNone(self.adapter.sock)
         self.adapter.send_control_packet(b"\x66")  # must be a no-op
 
+    # replies captured on the drone (logs/sensor_20261203_170847)
+    REPLY_ZERO = bytes.fromhex("662a000000000000002a")
+    REPLY_UP = bytes.fromhex("662a000007000700002a")
+    REPLY_DOWN = bytes.fromhex("662a00fff3fff300002a")  # -13
+
+    def test_parse_reply_vertical_speed(self):
+        self.assertEqual(RxdroneRcProtocolAdapter.parse_reply(self.REPLY_ZERO), [0])
+        self.assertEqual(RxdroneRcProtocolAdapter.parse_reply(self.REPLY_UP), [7])
+        self.assertEqual(RxdroneRcProtocolAdapter.parse_reply(self.REPLY_DOWN), [-13])
+
+    def test_parse_two_replies_in_one_datagram(self):
+        self.assertEqual(RxdroneRcProtocolAdapter.parse_reply(self.REPLY_UP + self.REPLY_DOWN), [7, -13])
+
+    def test_parse_ignores_other_data(self):
+        for data in (b"", b"\x00", self.REPLY_UP[:9], bytes(10), bytes.fromhex("660f") + bytes(13)):
+            self.assertEqual(RxdroneRcProtocolAdapter.parse_reply(data), [], data.hex())
+
+    def test_handle_reply_keeps_latest_value(self):
+        self.assertIsNone(self.adapter.telemetry()["vertical_speed"])
+        self.adapter.handle_reply(self.REPLY_UP + self.REPLY_DOWN)
+        t = self.adapter.telemetry()
+        self.assertEqual(t["vertical_speed"], -13)
+        self.assertEqual(t["reply_count"], 2)
+        self.assertLess(t["last_reply_age_s"], 1.0)
+        self.adapter.handle_reply(b"\x01\x02")  # unknown: ignored
+        self.assertEqual(self.adapter.telemetry()["vertical_speed"], -13)
+
+    def test_enabled_adapter_reads_replies_from_fake_drone(self):
+        drone = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        drone.bind(("127.0.0.1", 0))
+        drone.settimeout(2.0)
+        port = drone.getsockname()[1]
+        adapter = RxdroneRcProtocolAdapter("127.0.0.1", port, enabled=True)
+        try:
+            for _ in range(10):  # start-up zero bytes
+                drone.recvfrom(64)
+            adapter.send_control_packet(adapter.build_control_packet(self.model))
+            packet, addr = drone.recvfrom(64)
+            self.assertEqual(packet[6:8], b"\x00\x00")  # neutral, no flags
+            drone.sendto(self.REPLY_UP + self.REPLY_DOWN, addr)
+            deadline = time.time() + 2.0
+            while adapter.vertical_speed is None and time.time() < deadline:
+                time.sleep(0.02)
+                adapter.send_control_packet(adapter.build_control_packet(self.model))
+            self.assertEqual(adapter.vertical_speed, -13)
+        finally:
+            adapter.stop()
+            drone.close()
+
 
 class RxdroneVideoModelTests(unittest.TestCase):
     def setUp(self):
