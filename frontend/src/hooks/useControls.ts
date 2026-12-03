@@ -376,6 +376,7 @@ export function useControls() {
   const takeOff = () => sendCommand("takeoff");
   const land    = () => sendCommand("land");
   const emergencyStop = () => sendCommand("estop");
+  const switchCamera = () => sendCommand("switch_camera");
   const setSpeedIndex = useCallback((speedIndex: number) => {
     sendCommand("set_speed_index", { speed_index: speedIndex });
   }, []);
@@ -403,6 +404,7 @@ export function useControls() {
     takeOff,
     land,
     emergencyStop,
+    switchCamera,
     setSpeedIndex,
     speedTier,
     setSpeedTier,

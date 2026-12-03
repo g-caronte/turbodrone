@@ -16,6 +16,7 @@ function App() {
     takeOff,
     land,
     emergencyStop,
+    switchCamera,
     speedTier,
     setSpeedTier,
     cameraTiltDirection,
@@ -35,6 +36,7 @@ function App() {
         onTakeoff={takeOff}
         onLand={land}
         onEstop={emergencyStop}
+        onSwitchCamera={switchCamera}
         onSpeedChange={setSpeedTier}
         onCameraTiltChange={setCameraTiltDirection}
       />

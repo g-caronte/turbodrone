@@ -74,6 +74,21 @@ class VideoReceiverService:
     # ────────── stream access ────────── #
     def get_frame_queue(self) -> queue.Queue:
         return self.frame_queue
+
+    def switch_camera(self):
+        """
+        Ask the live adapter to toggle camera, if it can. Returns what the adapter
+        returns (rxdrone: the camera requested) or None when unsupported.
+        An int result is kept in the adapter args, so an adapter re-created after
+        a lost connection comes back on the same camera.
+        """
+        switch = getattr(self.protocol, "switch_camera", None)
+        if not callable(switch):
+            return None
+        requested = switch()
+        if isinstance(requested, int) and "camera" in self.protocol_adapter_args:
+            self.protocol_adapter_args["camera"] = requested
+        return requested
     
     # ────────── receiver loop ────────── #
     def _receiver_loop(self) -> None:

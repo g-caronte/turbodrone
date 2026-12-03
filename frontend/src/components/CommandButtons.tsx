@@ -6,6 +6,7 @@ interface CommandButtonsProps {
   onTakeoff: () => void;
   onLand: () => void;
   onEstop: () => void;
+  onSwitchCamera: () => void;
 }
 
 const disabledButtonClasses =
@@ -20,6 +21,7 @@ export default function CommandButtons({
   onTakeoff,
   onLand,
   onEstop,
+  onSwitchCamera,
 }: CommandButtonsProps) {
   return (
     <div className="flex flex-col items-center gap-2 bg-gray-900/70 backdrop-blur-md border border-gray-700/80 rounded-lg shadow-xl p-3">
@@ -63,6 +65,15 @@ export default function CommandButtons({
         >
           E-STOP
         </button>
+        {capabilities.camera_switch && (
+          <button
+            onClick={onSwitchCamera}
+            className={`${baseButtonClasses} bg-sky-700 hover:bg-sky-800 active:bg-sky-900 active:scale-95 text-white border-sky-400/60`}
+            title="Switch between the drone's cameras"
+          >
+            Camera
+          </button>
+        )}
       </div>
     </div>
   );

@@ -130,7 +130,7 @@ def _control_capabilities_for_drone(drone_type: str) -> dict[str, bool]:
             "land": True,
             "estop": True,
             "camera_tilt": False,
-            "camera_switch": False,
+            "camera_switch": True,
             "speed_control": False,
         }
 
@@ -723,6 +723,12 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                     _apply_camera_tilt_command(flight_controller.model, data)
                 except Exception:
                     pass
+            elif msg_type == "switch_camera":
+                if control_capabilities.get("camera_switch") and receiver:
+                    try:
+                        receiver.switch_camera()
+                    except Exception as exc:
+                        logger.warning("[WebSocket] switch_camera failed: %s", exc)
     except WebSocketDisconnect:
         logger.info("[WebSocket] Client disconnected")
     except Exception as e:

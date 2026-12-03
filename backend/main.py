@@ -341,7 +341,10 @@ def main():
     
     # Start CLI view
     try:
-        view = CLIView(controller)
+        view = CLIView(
+            controller,
+            on_switch_camera=video_receiver.switch_camera if video_receiver else None,
+        )
         view.run()
     except KeyboardInterrupt:
         pass
@@ -358,4 +361,4 @@ def main():
             video_thread.join()          # wait until the window thread exits
 
 if __name__ == "__main__":
-    main()
+    main()

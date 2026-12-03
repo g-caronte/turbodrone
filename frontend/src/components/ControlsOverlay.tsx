@@ -13,6 +13,7 @@ interface ControlsOverlayProps {
   onTakeoff: () => void;
   onLand: () => void;
   onEstop: () => void;
+  onSwitchCamera: () => void;
   onSpeedChange: (tier: SpeedTier) => void;
   onCameraTiltChange: (direction: CameraTiltDirection) => void;
 }
@@ -26,6 +27,7 @@ export default function ControlsOverlay({
   onTakeoff,
   onLand,
   onEstop,
+  onSwitchCamera,
   onSpeedChange,
   onCameraTiltChange,
 }: ControlsOverlayProps) {
@@ -60,6 +62,7 @@ export default function ControlsOverlay({
           onTakeoff={onTakeoff}
           onLand={onLand}
           onEstop={onEstop}
+          onSwitchCamera={onSwitchCamera}
         />
 
         {commandCapabilities.speed_control && (

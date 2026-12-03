@@ -97,7 +97,9 @@ Jieli realtime stream (UDP `2224`), rotated 90° by default because the camera i
 mounted sideways. Options: `RXDRONE_ROTATE` (0/90/180/270), `RXDRONE_VIDEO_WIDTH`,
 `RXDRONE_VIDEO_HEIGHT`, `RXDRONE_VIDEO_FPS`, `RXDRONE_CTP_PORT` (default `2228`),
 `RXDRONE_VIDEO_DEBUG`, `RXDRONE_DUMP_DIR` (saves the first 30 s of raw video
-packets). See `docs/research/rxdrone.md`.
+packets). The drone also has a downward camera (UDP `2225`): switch with the
+**Camera** button in the web UI or `C` in the CLI (`--with-video`);
+`RXDRONE_CAMERA=1` starts on it. See `docs/research/rxdrone.md`.
 
 `x69_lg` supports three video modes via `X69_LG_VIDEO_MODE`:
 

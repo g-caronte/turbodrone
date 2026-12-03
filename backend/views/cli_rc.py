@@ -7,8 +7,9 @@ from services.flight_controller import FlightController
 class CLIView:
     """Curses-based CLI view for drone remote control"""
     
-    def __init__(self, flight_controller):
+    def __init__(self, flight_controller, on_switch_camera=None):
         self.controller = flight_controller
+        self.on_switch_camera = on_switch_camera  # optional: returns the camera requested
         self.sensitivity_mode = 0  # 0=normal, 1=precise, 2=aggressive
         self.sensitivity_labels = ["Normal", "Precise", "Aggressive"]
         self.PRESS_THRESHOLD = 0.4  # threshold for key being held
@@ -23,7 +24,7 @@ class CLIView:
         stdscr.nodelay(True)
         stdscr.keypad(True)
         help_msg = "W/S=throttle  A/D=yaw  Arrows=pitch/roll  T=takeoff  L=land  Q=quit"
-        help_msg2 = "F=debug packets  X=sensitivity mode"
+        help_msg2 = "F=debug packets  X=sensitivity mode" + ("  C=switch camera" if self.on_switch_camera else "")
 
         # direction states and last-press timestamps
         throttle_dir = yaw_dir = pitch_dir = roll_dir = 0
@@ -48,6 +49,8 @@ class CLIView:
                 self.controller.model.land()
             elif c in (ord('f'), ord('F')):
                 debug_enabled = self.controller.protocol.toggle_debug()
+            elif c in (ord('c'), ord('C')) and self.on_switch_camera:
+                self.on_switch_camera()
             elif c in (ord('x'), ord('X')):
                 # Toggle sensitivity mode
                 self.sensitivity_mode = (self.sensitivity_mode + 1) % 3
